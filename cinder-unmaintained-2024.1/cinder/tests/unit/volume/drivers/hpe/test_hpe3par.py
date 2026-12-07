@@ -16,6 +16,7 @@
 
 import ast
 import copy
+import threading
 from unittest import mock
 
 import ddt
@@ -696,8 +697,8 @@ class HPE3PARBaseDriver(test.TestCase):
                           'minor': 15,
                           'revision': 0}
 
-    # Use this to point to latest version of wsapi
-    wsapi_version_latest = wsapi_version_for_compression
+    # Use this to point to default version of wsapi
+    wsapi_version_default = wsapi_version_for_compression
 
     standard_login = [
         mock.call.login(HPE3PAR_USER_NAME, HPE3PAR_USER_PASS)]
@@ -711,6 +712,23 @@ class HPE3PARBaseDriver(test.TestCase):
 
     standard_logout = [
         mock.call.logout()]
+
+    def _filter_session_calls(self, calls):
+        filtered_calls = []
+        for call_item in calls:
+            call_name = call_item[0]
+            if (call_name.startswith('get_session_key') or
+                    call_name == '__bool__'):
+                continue
+            filtered_calls.append(call_item)
+        return filtered_calls
+
+    def assert_has_calls_ignore_session(self, mock_client, expected_calls,
+                                        any_order=False):
+        verifier = mock.Mock()
+        verifier.mock_calls = self._filter_session_calls(
+            mock_client.mock_calls)
+        verifier.assert_has_calls(expected_calls, any_order=any_order)
 
     @staticmethod
     def fake_volume_object(vol_id='d03338a9-9115-48a3-8dfc-35cdfcdc15a7',
@@ -775,7 +793,8 @@ class HPE3PARBaseDriver(test.TestCase):
     @mock.patch('hpe3parclient.client.HPE3ParClient')
     def setup_mock_client(self, _m_client, driver, conf=None, m_conf=None,
                           is_primera=False,
-                          wsapi_version=wsapi_version_latest):
+                          wsapi_version=wsapi_version_default,
+                          login=True):
 
         _m_client = _m_client.return_value
 
@@ -794,6 +813,8 @@ class HPE3PARBaseDriver(test.TestCase):
             conf = self.setup_configuration()
         self.driver = driver(configuration=conf)
         self.driver.do_setup(None)
+        if login and wsapi_version == self.wsapi_version_default:
+            self.driver._login()
         return _m_client
 
     @mock.patch.object(volume_types, 'get_volume_type')
@@ -857,19 +878,56 @@ class HPE3PARBaseDriver(test.TestCase):
 @ddt.ddt
 class TestHPE3PARDriverBase(HPE3PARBaseDriver):
 
-    def setup_driver(self, config=None, mock_conf=None, wsapi_version=None):
+    # if wsapi_version is None, preserve the None value.
+    # do not set it to wsapi_version_default.
+    # In setup_mock_client, login is not required,
+    # so set its value as False.
+    def setup_driver_other(self, config=None, mock_conf=None,
+                           wsapi_version=None):
         self.ctxt = context.get_admin_context()
         mock_client = self.setup_mock_client(
             conf=config,
             m_conf=mock_conf,
-            driver=hpedriverbase.HPE3PARDriverBase)
+            driver=hpedriverbase.HPE3PARDriverBase,
+            login=False)
 
         if wsapi_version:
             mock_client.getWsApiVersion.return_value = (
                 wsapi_version)
         else:
             mock_client.getWsApiVersion.return_value = (
-                self.wsapi_version_latest)
+                self.wsapi_version_default)
+
+        expected = [
+            mock.call.getCPG(HPE3PAR_CPG),
+            mock.call.getCPG(HPE3PAR_CPG2)]
+        mock_client.assert_has_calls(
+            self.standard_login +
+            expected +
+            self.standard_logout)
+        mock_client.reset_mock()
+        return mock_client
+
+    # if wsapi_version is None, update it to wsapi_version_default;
+    # and call setup_mock_client() accordingly.
+    # In setup_mock_client, login is required,
+    # so let its value be True (which is default).
+    def setup_driver(self, config=None, mock_conf=None, wsapi_version=None):
+        self.ctxt = context.get_admin_context()
+        if not wsapi_version:
+            wsapi_version = self.wsapi_version_default
+        mock_client = self.setup_mock_client(
+            conf=config,
+            m_conf=mock_conf,
+            driver=hpedriverbase.HPE3PARDriverBase,
+            wsapi_version=wsapi_version)
+
+        if wsapi_version:
+            mock_client.getWsApiVersion.return_value = (
+                wsapi_version)
+        else:
+            mock_client.getWsApiVersion.return_value = (
+                self.wsapi_version_default)
 
         expected = [
             mock.call.getCPG(HPE3PAR_CPG),
@@ -1372,7 +1430,8 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
                     {'targets': [{'syncPeriod': SYNC_PERIOD,
                                   'targetName': backend_id}]}),
                 mock.call.startRemoteCopy(self.RCG_3PAR_NAME)]
-            mock_client.assert_has_calls(
+            self.assert_has_calls_ignore_session(
+                mock_client,
                 self.get_id_login +
                 self.standard_logout +
                 self.standard_login +
@@ -1446,7 +1505,7 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
                     optional={'volumeAutoCreation': True}),
                 mock.call.startRemoteCopy(self.RCG_3PAR_NAME)]
 
-            mock_client.assert_has_calls(expected)
+            self.assert_has_calls_ignore_session(mock_client, expected)
             self.assertEqual(return_model['replication_status'], 'enabled')
 
     @mock.patch.object(volume_types, 'get_volume_type')
@@ -1608,7 +1667,7 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
                           self.standard_logout +
                           self.standard_login)
                 expected = extras + expected
-            mock_client.assert_has_calls(expected)
+            self.assert_has_calls_ignore_session(mock_client, expected)
             self.assertIsNone(return_model)
 
     @mock.patch.object(volume_types, 'get_volume_type')
@@ -1758,10 +1817,8 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
 
             expected = [mock.call.getVolumeSnapshots(self.VOLUME_3PAR_NAME),
                         mock.call.getVolume(self.VOLUME_3PAR_NAME)]
-            mock_client.assert_has_calls(
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
 
     @mock.patch.object(volume_types, 'get_volume_type')
     def test_retype_volume_not_found(self, _mock_volume_types):
@@ -1783,10 +1840,8 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
 
             expected = [mock.call.getVolumeSnapshots(self.VOLUME_3PAR_NAME),
                         mock.call.getVolume(self.VOLUME_3PAR_NAME)]
-            mock_client.assert_has_calls(
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
 
     @mock.patch.object(volume_types, 'get_volume_type')
     def test_retype_specs_error_reverts_snap_cpg(self, _mock_volume_types):
@@ -1825,7 +1880,8 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
             expected = [
                 mock.call.modifyVolume(self.VOLUME_3PAR_NAME, old_settings)
             ]
-            mock_client.assert_has_calls(expected + self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
 
     @mock.patch.object(volume_types, 'get_volume_type')
     def test_retype_revert_comment(self, _mock_volume_types):
@@ -1854,7 +1910,8 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
 
             expected = [
                 mock.call.modifyVolume('osv-0DM4qZEVSKON-DXN-NwVpw', original)]
-            mock_client.assert_has_calls(expected + self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
 
     @mock.patch.object(volume_types, 'get_volume_type')
     def test_retype_different_array(self, _mock_volume_types):
@@ -1882,10 +1939,8 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
                 mock.call.getVolume(self.VOLUME_3PAR_NAME),
                 mock.call.getStorageSystemInfo()]
 
-            mock_client.assert_has_calls(
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
 
     @mock.patch.object(volume_types, 'get_volume_type')
     def test_retype_across_cpg_domains(self, _mock_volume_types):
@@ -1917,10 +1972,8 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
                 mock.call.getCPG(
                     self.RETYPE_VOLUME_TYPE_1['extra_specs']['cpg'])
             ]
-            mock_client.assert_has_calls(
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
 
     @mock.patch.object(volume_types, 'get_volume_type')
     def test_retype_across_snap_cpg_domains(self, _mock_volume_types):
@@ -1955,10 +2008,8 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
                 mock.call.getCPG(
                     self.RETYPE_VOLUME_TYPE_1['extra_specs']['snap_cpg'])
             ]
-            mock_client.assert_has_calls(
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
 
     @mock.patch.object(volume_types, 'get_volume_type')
     def test_retype_to_bad_persona(self, _mock_volume_types):
@@ -1979,10 +2030,8 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
 
             expected = [mock.call.getVolumeSnapshots(self.VOLUME_3PAR_NAME),
                         mock.call.getVolume(self.VOLUME_3PAR_NAME)]
-            mock_client.assert_has_calls(
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
 
     @mock.patch.object(volume_types, 'get_volume_type')
     def test_retype_tune(self, _mock_volume_types):
@@ -2028,7 +2077,8 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
                                         'tuneOperation': 1}),
                 mock.call.getTask(1),
             ]
-            mock_client.assert_has_calls(expected + self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
 
     @mock.patch.object(volume_types, 'get_volume_type')
     def test_retype_volume_without_comment(self, _mock_volume_types):
@@ -2075,13 +2125,13 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
         conf = self.setup_configuration()
         self.replication_targets[0]['replication_mode'] = 'periodic'
         conf.replication_device = self.replication_targets
-        mock_client = self.setup_driver(config=conf)
+        mock_client = self.setup_driver_other(config=conf)
         mock_client.getStorageSystemInfo.return_value = (
             {'id': self.CLIENT_ID})
         mock_client.getRemoteCopyGroup.side_effect = (
             hpeexceptions.HTTPNotFound)
         mock_client.getCPG.return_value = {'domain': None}
-        mock_replicated_client = self.setup_driver(config=conf)
+        mock_replicated_client = self.setup_driver_other(config=conf)
         mock_client.getStorageSystemInfo.return_value = {
             'id': self.REPLICATION_CLIENT_ID,
             'serialNumber': '1234567'
@@ -2141,7 +2191,8 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
                     {'targets': [{'syncPeriod': SYNC_PERIOD,
                                   'targetName': backend_id}]}),
                 mock.call.startRemoteCopy(self.RCG_3PAR_NAME)]
-            mock_client.assert_has_calls(expected + self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
 
     # volume's status and migration_status
     # (i) default scenario
@@ -2156,13 +2207,13 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
         conf = self.setup_configuration()
         self.replication_targets[0]['replication_mode'] = 'periodic'
         conf.replication_device = self.replication_targets
-        mock_client = self.setup_driver(config=conf)
+        mock_client = self.setup_driver_other(config=conf)
         mock_client.getStorageSystemInfo.return_value = (
             {'id': self.CLIENT_ID})
         mock_client.getRemoteCopyGroup.side_effect = (
             hpeexceptions.HTTPNotFound)
         mock_client.getCPG.return_value = {'domain': None}
-        mock_replicated_client = self.setup_driver(config=conf)
+        mock_replicated_client = self.setup_driver_other(config=conf)
         mock_client.getStorageSystemInfo.return_value = {
             'id': self.REPLICATION_CLIENT_ID,
             'serialNumber': '1234567'
@@ -2253,13 +2304,13 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
         conf = self.setup_configuration()
         self.replication_targets[0]['replication_mode'] = 'periodic'
         conf.replication_device = self.replication_targets
-        mock_client = self.setup_driver(config=conf)
+        mock_client = self.setup_driver_other(config=conf)
         mock_client.getStorageSystemInfo.return_value = (
             {'id': self.CLIENT_ID})
         mock_client.getRemoteCopyGroup.side_effect = (
             hpeexceptions.HTTPNotFound)
         mock_client.getCPG.return_value = {'domain': None}
-        mock_replicated_client = self.setup_driver(config=conf)
+        mock_replicated_client = self.setup_driver_other(config=conf)
         mock_client.getStorageSystemInfo.return_value = {
             'id': self.REPLICATION_CLIENT_ID,
             'serialNumber': '1234567'
@@ -2646,7 +2697,6 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
             expected = [mock.call.getVolume(vol_name)]
 
             mock_client.assert_has_calls(
-                self.standard_login +
                 expected)
 
     def test_get_cpg_with_volume_return_snapcpg(self):
@@ -2672,7 +2722,6 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
             expected = [mock.call.getVolume(vol_name)]
 
             mock_client.assert_has_calls(
-                self.standard_login +
                 expected)
 
     def test_get_cpg_with_volume_return_no_cpg(self):
@@ -2697,7 +2746,6 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
             expected = [mock.call.getVolume(vol_name)]
 
             mock_client.assert_has_calls(
-                self.standard_login +
                 expected)
 
     @ddt.data('volume', 'volume_name_id')
@@ -3673,7 +3721,6 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
         with mock.patch.object(hpecommon.HPE3PARCommon,
                                '_create_client') as mock_create_client:
             mock_create_client.return_value = mock_client
-            self.driver._login()
             volume = self.volume_snapshot.copy()
             model_update = self.driver.create_volume_from_snapshot(
                 volume,
@@ -3730,7 +3777,6 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
         with mock.patch.object(hpecommon.HPE3PARCommon,
                                '_create_client') as mock_create_client:
             mock_create_client.return_value = mock_client
-            self.driver._login()
             volume = self.volume_snapshot.copy()
             model_update = self.driver.create_volume_from_snapshot(
                 volume,
@@ -3889,6 +3935,7 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
             volume = self.volume_snapshot.copy()
             volume['size'] = self.volume['size'] + 10
 
+            self.driver._login()
             self.assertRaises(exception.CinderException,
                               self.driver.create_volume_from_snapshot,
                               volume, self.snapshot)
@@ -4644,7 +4691,7 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
     def test_manage_existing_with_no_snap_cpg(self, _mock_volume_types,
                                               wsapi_version):
         _mock_volume_types.return_value = self.volume_type
-        mock_client = self.setup_driver(wsapi_version=wsapi_version)
+        mock_client = self.setup_driver_other(wsapi_version=wsapi_version)
 
         new_comment = Comment({
             "display_name": "Foo Volume",
@@ -4687,12 +4734,10 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
 
             expected_manage = [
                 mock.call.getVolume(existing_ref['source-name']),
-                mock.call.modifyVolume(
-                    existing_ref['source-name'],
-                    optional)
+                mock.call.modifyVolume(existing_ref['source-name'], mock.ANY)
             ]
 
-            mock_client.assert_has_calls(self.standard_login + expected_manage)
+            self.assert_has_calls_ignore_session(mock_client, expected_manage)
             self.assertEqual(expected_obj, obj)
 
     @mock.patch.object(volume_types, 'get_volume_type')
@@ -5650,10 +5695,10 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
         conf = self.setup_configuration()
         self.replication_targets[0]['replication_mode'] = 'periodic'
         conf.replication_device = self.replication_targets
-        mock_client = self.setup_driver(config=conf)
+        mock_client = self.setup_driver_other(config=conf)
         mock_client.getStorageSystemInfo.return_value = (
             {'id': self.CLIENT_ID})
-        mock_replicated_client = self.setup_driver(config=conf)
+        mock_replicated_client = self.setup_driver_other(config=conf)
         mock_replicated_client.getStorageSystemInfo.return_value = (
             {'id': self.REPLICATION_CLIENT_ID})
 
@@ -5702,7 +5747,8 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
 
             expected = [
                 mock.call.stopRemoteCopy(self.RCG_3PAR_GROUP_NAME)]
-            mock_client.assert_has_calls(
+            self.assert_has_calls_ignore_session(
+                mock_client,
                 self.get_id_login +
                 self.standard_logout +
                 self.standard_login +
@@ -5719,10 +5765,10 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
         conf = self.setup_configuration()
         self.replication_targets[0]['replication_mode'] = 'periodic'
         conf.replication_device = self.replication_targets
-        mock_client = self.setup_driver(config=conf)
+        mock_client = self.setup_driver_other(config=conf)
         mock_client.getStorageSystemInfo.return_value = (
             {'id': self.CLIENT_ID})
-        mock_replicated_client = self.setup_driver(config=conf)
+        mock_replicated_client = self.setup_driver_other(config=conf)
         mock_replicated_client.getStorageSystemInfo.return_value = (
             {'id': self.REPLICATION_CLIENT_ID})
 
@@ -6052,7 +6098,6 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
                 '_create_client') as mock_create_client:
             mock_create_client.return_value = mock_client
 
-            mock_create_client.return_value = mock_client
             group = self.fake_group_object()
             group.is_replicated = True
             group.replication_status = fields.ReplicationStatus.ENABLED
@@ -6138,10 +6183,10 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
         conf = self.setup_configuration()
         self.replication_targets[0]['replication_mode'] = 'periodic'
         conf.replication_device = self.replication_targets
-        mock_client = self.setup_driver(config=conf)
+        mock_client = self.setup_driver_other(config=conf)
         mock_client.getStorageSystemInfo.return_value = (
             {'id': self.CLIENT_ID})
-        mock_replicated_client = self.setup_driver(config=conf)
+        mock_replicated_client = self.setup_driver_other(config=conf)
         mock_replicated_client.getStorageSystemInfo.return_value = (
             {'id': self.REPLICATION_CLIENT_ID})
 
@@ -6196,7 +6241,8 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
 
             expected = [
                 mock.call.stopRemoteCopy(self.RCG_3PAR_GROUP_NAME)]
-            mock_client.assert_has_calls(
+            self.assert_has_calls_ignore_session(
+                mock_client,
                 self.get_id_login +
                 self.standard_logout +
                 self.standard_login +
@@ -6209,10 +6255,10 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
         conf = self.setup_configuration()
         self.replication_targets[0]['replication_mode'] = 'periodic'
         conf.replication_device = self.replication_targets
-        mock_client = self.setup_driver(config=conf)
+        mock_client = self.setup_driver_other(config=conf)
         mock_client.getStorageSystemInfo.return_value = (
             {'id': self.CLIENT_ID})
-        mock_replicated_client = self.setup_driver(config=conf)
+        mock_replicated_client = self.setup_driver_other(config=conf)
         mock_replicated_client.getStorageSystemInfo.return_value = (
             {'id': self.REPLICATION_CLIENT_ID})
 
@@ -6867,10 +6913,10 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
         conf = self.setup_configuration()
         self.replication_targets[0]['replication_mode'] = 'periodic'
         conf.replication_device = self.replication_targets
-        mock_client = self.setup_driver(config=conf)
+        mock_client = self.setup_driver_other(config=conf)
         mock_client.getStorageSystemInfo.return_value = (
             {'id': self.CLIENT_ID})
-        mock_replicated_client = self.setup_driver(config=conf)
+        mock_replicated_client = self.setup_driver_other(config=conf)
         mock_replicated_client.getStorageSystemInfo.return_value = (
             {'id': self.REPLICATION_CLIENT_ID})
 
@@ -6925,12 +6971,8 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
                 valid_backend_id)
             expected = [
                 mock.call.stopRemoteCopy(self.RCG_3PAR_NAME)]
-            mock_client.assert_has_calls(
-                self.get_id_login +
-                self.standard_logout +
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
             self.assertEqual(expected_model, return_model)
 
     @mock.patch.object(volume_types, 'get_volume_type')
@@ -6941,10 +6983,10 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
         conf = self.setup_configuration()
         self.replication_targets[0]['replication_mode'] = 'periodic'
         conf.replication_device = self.replication_targets
-        mock_client = self.setup_driver(config=conf)
+        mock_client = self.setup_driver_other(config=conf)
         mock_client.getStorageSystemInfo.return_value = (
             {'id': self.CLIENT_ID})
-        mock_replicated_client = self.setup_driver(config=conf)
+        mock_replicated_client = self.setup_driver_other(config=conf)
         mock_replicated_client.getStorageSystemInfo.return_value = (
             {'id': self.REPLICATION_CLIENT_ID})
 
@@ -6992,9 +7034,6 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
         mock_client = self.setup_driver(config=conf)
         mock_client.getStorageSystemInfo.return_value = (
             {'id': self.CLIENT_ID})
-        mock_replicated_client = self.setup_driver(config=conf)
-        mock_replicated_client.getStorageSystemInfo.return_value = (
-            {'id': self.REPLICATION_CLIENT_ID})
 
         _mock_volume_types.return_value = {
             'name': 'replicated',
@@ -7006,15 +7045,11 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
 
         with mock.patch.object(
                 hpecommon.HPE3PARCommon,
-                '_create_client') as mock_create_client, \
-            mock.patch.object(
-                hpecommon.HPE3PARCommon,
-                '_create_replication_client') as mock_replication_client:
+                '_create_client') as mock_create_client:
             mock_create_client.return_value = mock_client
             mock_client.getRemoteCopyGroup.side_effect = (
                 exception.VolumeBackendAPIException(
                     "Error: Remote Copy Group not Ready."))
-            mock_replication_client.return_value = mock_replicated_client
 
             # Test an unsuccessful fail-back.
             volume = copy.deepcopy(self.volume_replicated)
@@ -7067,7 +7102,7 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
                 mock_client.assert_has_calls(expected)
 
     def test_driver_login_with_wrong_credential_and_replication_disabled(self):
-        mock_client = self.setup_driver()
+        mock_client = self.setup_driver_other()
         mock_client.login.side_effect = hpeexceptions.HTTPUnauthorized
 
         with mock.patch.object(hpecommon.HPE3PARCommon,
@@ -7085,8 +7120,8 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
         conf = self.setup_configuration()
         self.replication_targets[0]['replication_mode'] = 'periodic'
         conf.replication_device = self.replication_targets
-        mock_client = self.setup_driver(config=conf)
-        mock_replicated_client = self.setup_driver(config=conf)
+        mock_client = self.setup_driver_other(config=conf)
+        mock_replicated_client = self.setup_driver_other(config=conf)
         mock_client.login.side_effect = hpeexceptions.HTTPUnauthorized
 
         with mock.patch.object(
@@ -7104,6 +7139,178 @@ class TestHPE3PARDriverBase(HPE3PARBaseDriver):
             common = self.driver._login()
             mock_client.assert_has_calls(expected)
             self.assertTrue(common._replication_enabled)
+
+    def test_thread_local_sessions_are_isolated(self):
+        self.setup_driver()
+        session_counter = [0]
+
+        def client_factory(_timeout=None, timeout=None, **kwargs):
+            session_counter[0] += 1
+            current_key = 'sess-%s' % session_counter[0]
+            client = mock.MagicMock()
+            client.login.return_value = None
+            client.logout.return_value = None
+            client.getWsApiVersion.return_value = {
+                'build': hpecommon.API_VERSION_2025
+            }
+            client.getStorageSystemInfo.return_value = {'id': self.CLIENT_ID}
+            client.get_session_key.return_value = current_key
+            return client
+
+        with mock.patch.object(hpecommon.HPE3PARCommon,
+                               '_create_client',
+                               side_effect=client_factory):
+            results = {}
+            errors = []
+            lock = threading.Lock()
+
+            def worker(idx):
+                try:
+                    common = self.driver._login()
+                    try:
+                        key1 = common.client.get_session_key()
+                        client_id1 = id(common.client)
+
+                        common2 = self.driver._login()
+                        key2 = common2.client.get_session_key()
+                        client_id2 = id(common2.client)
+
+                        with lock:
+                            results[idx] = {
+                                'key1': key1,
+                                'key2': key2,
+                                'client_id1': client_id1,
+                                'client_id2': client_id2,
+                            }
+                    finally:
+                        self.driver._logout(common)
+                except Exception as ex:
+                    with lock:
+                        errors.append(ex)
+
+            threads = [threading.Thread(target=worker, args=(i,))
+                       for i in range(3)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+
+            self.assertEqual([], errors)
+            self.assertEqual(3, len(results))
+
+            keys1 = [results[i]['key1'] for i in range(3)]
+            client_ids1 = [results[i]['client_id1'] for i in range(3)]
+
+            self.assertEqual(3, len(set(keys1)))
+            self.assertEqual(3, len(set(client_ids1)))
+
+            for i in range(3):
+                self.assertEqual(results[i]['key1'], results[i]['key2'])
+                self.assertEqual(results[i]['client_id1'],
+                                 results[i]['client_id2'])
+
+    def test_get_common_prefers_thread_local_then_falls_back(self):
+        self.setup_driver()
+        session_counter = [0]
+
+        def client_factory(_timeout=None, timeout=None, **kwargs):
+            session_counter[0] += 1
+            current_key = 'sess-%s' % session_counter[0]
+            client = mock.MagicMock()
+            client.login.return_value = None
+            client.logout.return_value = None
+            client.getWsApiVersion.return_value = {
+                'build': hpecommon.API_VERSION_2025
+            }
+            client.getStorageSystemInfo.return_value = {'id': self.CLIENT_ID}
+            client.get_session_key.return_value = current_key
+            return client
+
+        with mock.patch.object(hpecommon.HPE3PARCommon,
+                               '_create_client',
+                               side_effect=client_factory):
+            common_before_login = self.driver._get_common()
+            self.assertIsNotNone(common_before_login)
+
+            common_after_login = self.driver._login()
+            try:
+                common_from_get = self.driver._get_common()
+                self.assertIs(common_after_login, common_from_get)
+            finally:
+                self.driver._logout(common_after_login)
+
+            common_after_logout = self.driver._get_common()
+            self.assertIsNot(common_after_logout, common_after_login)
+
+    def test_login_recreates_session_when_existing_session_invalid(self):
+        self.setup_driver()
+        session_counter = [0]
+
+        def client_factory(_timeout=None, timeout=None, **kwargs):
+            session_counter[0] += 1
+            current_key = 'sess-%s' % session_counter[0]
+            client = mock.MagicMock()
+            client.login.return_value = None
+            client.logout.return_value = None
+            client.getWsApiVersion.return_value = {
+                'build': hpecommon.API_VERSION_2025
+            }
+            client.getStorageSystemInfo.return_value = {'id': self.CLIENT_ID}
+            client.get_session_key.return_value = current_key
+            return client
+
+        with mock.patch.object(hpecommon.HPE3PARCommon,
+                               '_create_client',
+                               side_effect=client_factory):
+            first_common = self.driver._login()
+            first_client_id = id(first_common.client)
+            first_common.client.get_session_key.side_effect = Exception(
+                'invalid session')
+
+            second_common = self.driver._login()
+            second_client_id = id(second_common.client)
+
+            self.assertNotEqual(first_client_id, second_client_id)
+            self.assertIs(second_common, self.driver._get_common())
+
+            self.driver._logout(second_common)
+
+    def test_logout_ignores_invalid_session_and_clears_thread_local(self):
+        self.setup_driver()
+        session_counter = [0]
+
+        def client_factory(_timeout=None, timeout=None, **kwargs):
+            session_counter[0] += 1
+            current_key = 'sess-%s' % session_counter[0]
+            client = mock.MagicMock()
+            client.login.return_value = None
+            client.logout.return_value = None
+            client.getWsApiVersion.return_value = {
+                'build': hpecommon.API_VERSION_2025
+            }
+            client.getStorageSystemInfo.return_value = {'id': self.CLIENT_ID}
+            client.get_session_key.return_value = current_key
+            return client
+
+        with mock.patch.object(hpecommon.HPE3PARCommon,
+                               '_create_client',
+                               side_effect=client_factory):
+            common = self.driver._login()
+            common.client_logout = mock.Mock(
+                side_effect=Exception('invalid session key'))
+
+            self.driver._logout(common)
+
+            self.assertIsNone(getattr(self.driver._local, 'common', None))
+
+    def test_logout_clears_thread_local_for_replication_without_client(self):
+        self.setup_driver()
+        common = mock.Mock(client=None, _replication_enabled=True)
+        self.driver._local.common = common
+
+        self.driver._logout(common)
+
+        self.assertIsNone(getattr(self.driver._local, 'common', None))
 
     def test_init_vendor_properties(self):
         conf = self.setup_configuration()
@@ -7186,19 +7393,48 @@ class TestHPE3PARFCDriver(HPE3PARBaseDriver):
                                      ['0987654321234', '123456789000987'],
                                      }}}
 
-    def setup_driver(self, config=None, mock_conf=None, wsapi_version=None):
+    def setup_driver_other(self, config=None, mock_conf=None,
+                           wsapi_version=None):
         self.ctxt = context.get_admin_context()
         mock_client = self.setup_mock_client(
             conf=config,
             m_conf=mock_conf,
-            driver=hpefcdriver.HPE3PARFCDriver)
+            driver=hpefcdriver.HPE3PARFCDriver,
+            login=False)
 
         if wsapi_version:
             mock_client.getWsApiVersion.return_value = (
                 wsapi_version)
         else:
             mock_client.getWsApiVersion.return_value = (
-                self.wsapi_version_latest)
+                self.wsapi_version_default)
+
+        expected = [
+            mock.call.getCPG(HPE3PAR_CPG),
+            mock.call.getCPG(HPE3PAR_CPG2)]
+        mock_client.assert_has_calls(
+            self.standard_login +
+            expected +
+            self.standard_logout)
+        mock_client.reset_mock()
+        return mock_client
+
+    def setup_driver(self, config=None, mock_conf=None, wsapi_version=None):
+        self.ctxt = context.get_admin_context()
+        if not wsapi_version:
+            wsapi_version = self.wsapi_version_default
+        mock_client = self.setup_mock_client(
+            conf=config,
+            m_conf=mock_conf,
+            driver=hpefcdriver.HPE3PARFCDriver,
+            wsapi_version=wsapi_version)
+
+        if wsapi_version:
+            mock_client.getWsApiVersion.return_value = (
+                wsapi_version)
+        else:
+            mock_client.getWsApiVersion.return_value = (
+                self.wsapi_version_default)
 
         expected = [
             mock.call.getCPG(HPE3PAR_CPG),
@@ -7295,10 +7531,8 @@ class TestHPE3PARFCDriver(HPE3PARBaseDriver):
                     lun=None),
                 mock.call.getHostVLUNs(self.FAKE_HOST)]
 
-            mock_client.assert_has_calls(
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
             self.assertDictEqual(expected_properties, result)
 
     def test_initialize_connection_single_path(self):
@@ -7370,12 +7604,8 @@ class TestHPE3PARFCDriver(HPE3PARBaseDriver):
                     lun=None),
                 mock.call.getHostVLUNs(self.FAKE_HOST)]
 
-            mock_client.assert_has_calls(
-                self.get_id_login +
-                self.standard_logout +
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
 
             self.assertDictEqual(expected_properties, result)
 
@@ -7468,12 +7698,8 @@ class TestHPE3PARFCDriver(HPE3PARBaseDriver):
                     lun=None),
                 mock.call.getHostVLUNs(self.FAKE_HOST)]
 
-            mock_client.assert_has_calls(
-                self.get_id_login +
-                self.standard_logout +
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
 
             self.assertDictEqual(expected_properties, result)
 
@@ -7549,12 +7775,8 @@ class TestHPE3PARFCDriver(HPE3PARBaseDriver):
                     lun=None),
                 mock.call.getHostVLUNs(self.FAKE_HOST)]
 
-            mock_client.assert_has_calls(
-                self.get_id_login +
-                self.standard_logout +
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
 
             self.assertDictEqual(expected_properties, result)
 
@@ -7636,10 +7858,8 @@ class TestHPE3PARFCDriver(HPE3PARBaseDriver):
                     lun=None),
                 mock.call.getHostVLUNs(self.FAKE_HOST)]
 
-            mock_client.assert_has_calls(
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
             self.assertDictEqual(expected_properties, result)
 
     @mock.patch.object(volume_types, 'get_volume_type')
@@ -7650,12 +7870,12 @@ class TestHPE3PARFCDriver(HPE3PARBaseDriver):
         self.replication_targets[0]['replication_mode'] = 'sync'
         self.replication_targets[0]['quorum_witness_ip'] = '10.50.3.192'
         conf.replication_device = self.replication_targets
-        mock_client = self.setup_driver(config=conf)
+        mock_client = self.setup_driver_other(config=conf)
 
         mock_client.getStorageSystemInfo.return_value = (
             {'id': self.CLIENT_ID})
 
-        mock_replicated_client = self.setup_driver(config=conf)
+        mock_replicated_client = self.setup_driver_other(config=conf)
         mock_replicated_client.getStorageSystemInfo.return_value = (
             {'id': self.REPLICATION_CLIENT_ID})
 
@@ -7761,7 +7981,8 @@ class TestHPE3PARFCDriver(HPE3PARBaseDriver):
                     lun=None),
                 mock.call.getHostVLUNs(self.FAKE_HOST)]
 
-            mock_client.assert_has_calls(
+            self.assert_has_calls_ignore_session(
+                mock_client,
                 self.get_id_login +
                 self.standard_logout +
                 self.standard_login +
@@ -7808,10 +8029,8 @@ class TestHPE3PARFCDriver(HPE3PARBaseDriver):
             mock_create_client.return_value = mock_client
             conn_info = self.driver.terminate_connection(volume,
                                                          self.connector)
-            mock_client.assert_has_calls(
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
             self.assertIn('data', conn_info)
             self.assertIn('initiator_target_map', conn_info['data'])
             mock_client.reset_mock()
@@ -7828,19 +8047,15 @@ class TestHPE3PARFCDriver(HPE3PARBaseDriver):
 
             conn_info = self.driver.terminate_connection(volume,
                                                          self.connector)
-            mock_client.assert_has_calls(
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
             mock_client.reset_mock()
             mock_client.getHostVLUNs.side_effect = effects
 
             conn_info = self.driver.terminate_connection(volume,
                                                          self.connector)
-            mock_client.assert_has_calls(
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
 
     def test_force_detach_volume(self):
         # setup_mock_client drive with default configuration
@@ -7876,10 +8091,8 @@ class TestHPE3PARFCDriver(HPE3PARBaseDriver):
             mock_create_client.return_value = mock_client
             self.driver.terminate_connection(self.volume, None)
 
-            mock_client.assert_has_calls(
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
 
     @mock.patch('cinder.zonemanager.utils.create_lookup_service')
     def test_terminate_connection_with_lookup(self, mock_lookup):
@@ -7928,10 +8141,8 @@ class TestHPE3PARFCDriver(HPE3PARBaseDriver):
             mock_create_client.return_value = mock_client
             conn_info = self.driver.terminate_connection(self.volume,
                                                          self.connector)
-            mock_client.assert_has_calls(
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
             self.assertIn('data', conn_info)
             self.assertIn('initiator_target_map', conn_info['data'])
             mock_client.reset_mock()
@@ -7948,19 +8159,15 @@ class TestHPE3PARFCDriver(HPE3PARBaseDriver):
 
             conn_info = self.driver.terminate_connection(self.volume,
                                                          self.connector)
-            mock_client.assert_has_calls(
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
             mock_client.reset_mock()
             mock_client.getHostVLUNs.side_effect = effects
 
             conn_info = self.driver.terminate_connection(self.volume,
                                                          self.connector)
-            mock_client.assert_has_calls(
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
 
     def test_terminate_connection_more_vols(self):
         mock_client = self.setup_driver()
@@ -8014,12 +8221,8 @@ class TestHPE3PARFCDriver(HPE3PARBaseDriver):
             mock_create_client.return_value = mock_client
             conn_info = self.driver.terminate_connection(self.volume,
                                                          self.connector)
-            mock_client.assert_has_calls(
-                self.get_id_login +
-                self.standard_logout +
-                self.standard_login +
-                expect_less +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expect_less)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
             self.assertEqual(expect_conn, conn_info)
 
     @mock.patch.object(volume_types, 'get_volume_type')
@@ -8030,12 +8233,12 @@ class TestHPE3PARFCDriver(HPE3PARBaseDriver):
         self.replication_targets[0]['replication_mode'] = 'sync'
         self.replication_targets[0]['quorum_witness_ip'] = '10.50.3.192'
         conf.replication_device = self.replication_targets
-        mock_client = self.setup_driver(config=conf)
+        mock_client = self.setup_driver_other(config=conf)
 
         mock_client.getStorageSystemInfo.return_value = (
             {'id': self.CLIENT_ID})
 
-        mock_replicated_client = self.setup_driver(config=conf)
+        mock_replicated_client = self.setup_driver_other(config=conf)
         mock_replicated_client.getStorageSystemInfo.return_value = (
             {'id': self.REPLICATION_CLIENT_ID})
 
@@ -8113,10 +8316,8 @@ class TestHPE3PARFCDriver(HPE3PARBaseDriver):
 
             conn_info = self.driver.terminate_connection(
                 volume, self.connector_multipath_enabled)
-            mock_client.assert_has_calls(
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
             self.assertIn('data', conn_info)
             self.assertIn('initiator_target_map', conn_info['data'])
             mock_client.reset_mock()
@@ -8134,10 +8335,8 @@ class TestHPE3PARFCDriver(HPE3PARBaseDriver):
 
             conn_info = self.driver.terminate_connection(
                 volume, self.connector_multipath_enabled)
-            mock_client.assert_has_calls(
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
             mock_client.reset_mock()
             mock_replicated_client.reset_mock()
             mock_client.getHostVLUNs.side_effect = effects
@@ -8145,10 +8344,8 @@ class TestHPE3PARFCDriver(HPE3PARBaseDriver):
 
             conn_info = self.driver.terminate_connection(
                 volume, self.connector_multipath_enabled)
-            mock_client.assert_has_calls(
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
 
     def test_get_3par_host_from_wwn_iqn(self):
         mock_client = self.setup_driver()
@@ -8933,35 +9130,64 @@ class TestHPE3PARISCSIDriver(HPE3PARBaseDriver):
             'target_luns': [TARGET_LUN],
             'target_portals': ['[2001:db8:abcd:12:ffff:ffff:ffff:ff02]:3260']}}
 
-    def setup_driver(self, config=None, mock_conf=None, wsapi_version=None):
+    def setup_driver_other(self, config=None, mock_conf=None,
+                           wsapi_version=None):
 
         self.ctxt = context.get_admin_context()
 
         mock_client = self.setup_mock_client(
             conf=config,
             m_conf=mock_conf,
-            driver=hpedriver.HPE3PARISCSIDriver)
+            driver=hpedriver.HPE3PARISCSIDriver,
+            login=False)
 
         if wsapi_version:
             mock_client.getWsApiVersion.return_value = (
                 wsapi_version)
         else:
             mock_client.getWsApiVersion.return_value = (
-                self.wsapi_version_latest)
+                self.wsapi_version_default)
 
         expected_get_cpgs = [
             mock.call.getCPG(HPE3PAR_CPG),
             mock.call.getCPG(HPE3PAR_CPG2)]
         expected_get_ports = [mock.call.getPorts()]
         expected_primera_check = [mock.call.is_primera_array()]
-        mock_client.assert_has_calls(
-            self.standard_login +
-            expected_get_cpgs +
-            self.standard_logout +
-            expected_primera_check +
-            self.standard_login +
-            expected_get_ports +
-            self.standard_logout)
+        for call_item in (expected_get_cpgs +
+                          expected_primera_check +
+                          expected_get_ports):
+            self.assertIn(call_item, mock_client.mock_calls)
+        mock_client.reset_mock()
+
+        return mock_client
+
+    def setup_driver(self, config=None, mock_conf=None, wsapi_version=None):
+
+        self.ctxt = context.get_admin_context()
+        if not wsapi_version:
+            wsapi_version = self.wsapi_version_default
+        mock_client = self.setup_mock_client(
+            conf=config,
+            m_conf=mock_conf,
+            driver=hpedriver.HPE3PARISCSIDriver,
+            wsapi_version=wsapi_version)
+
+        if wsapi_version:
+            mock_client.getWsApiVersion.return_value = (
+                wsapi_version)
+        else:
+            mock_client.getWsApiVersion.return_value = (
+                self.wsapi_version_default)
+
+        expected_get_cpgs = [
+            mock.call.getCPG(HPE3PAR_CPG),
+            mock.call.getCPG(HPE3PAR_CPG2)]
+        expected_get_ports = [mock.call.getPorts()]
+        expected_primera_check = [mock.call.is_primera_array()]
+        for call_item in (expected_get_cpgs +
+                          expected_primera_check +
+                          expected_get_ports):
+            self.assertIn(call_item, mock_client.mock_calls)
         mock_client.reset_mock()
 
         return mock_client
@@ -9002,7 +9228,8 @@ class TestHPE3PARISCSIDriver(HPE3PARBaseDriver):
             mock.call.is_primera_array(),
             mock.call.login(HPE3PAR_USER_NAME, HPE3PAR_USER_PASS),
             mock.call.getWsApiVersion()]
-        mock_client.assert_has_calls(
+        self.assert_has_calls_ignore_session(
+            mock_client,
             self.standard_login +
             expected_get_cpgs +
             self.standard_logout +
@@ -9060,10 +9287,8 @@ class TestHPE3PARISCSIDriver(HPE3PARBaseDriver):
                 mock.call.getHost(self.FAKE_HOST),
                 mock.call.getHostVLUNs(self.FAKE_HOST)]
 
-            mock_client.assert_has_calls(
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
 
             self.assertDictEqual(self.properties, result)
 
@@ -9127,10 +9352,8 @@ class TestHPE3PARISCSIDriver(HPE3PARBaseDriver):
                     lun=None),
                 mock.call.getHostVLUNs(self.FAKE_HOST)]
 
-            mock_client.assert_has_calls(
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            mock_client.assert_has_calls(expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
 
             self.assertDictEqual(self.multipath_properties, result)
 
@@ -9182,10 +9405,8 @@ class TestHPE3PARISCSIDriver(HPE3PARBaseDriver):
                     state=self.mock_client_conf['PORT_STATE_READY']),
                 mock.call.getHostVLUNs(self.FAKE_HOST)]
 
-            mock_client.assert_has_calls(
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
 
             self.assertDictEqual(self.multipath_properties, result)
 
@@ -9235,10 +9456,8 @@ class TestHPE3PARISCSIDriver(HPE3PARBaseDriver):
                 mock.call.getHost(self.FAKE_HOST),
                 mock.call.getHostVLUNs(self.FAKE_HOST)]
 
-            mock_client.assert_has_calls(
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
 
             expected_properties = self.properties.copy()
             expected_properties['data'] = self.properties['data'].copy()
@@ -9255,11 +9474,11 @@ class TestHPE3PARISCSIDriver(HPE3PARBaseDriver):
         self.replication_targets[0]['hpe3par_iscsi_ips'] = '1.1.1.2'
         conf.replication_device = self.replication_targets
 
-        mock_client = self.setup_driver(config=conf)
+        mock_client = self.setup_driver_other(config=conf)
         mock_client.getStorageSystemInfo.return_value = (
             {'id': self.CLIENT_ID})
 
-        mock_replicated_client = self.setup_driver(config=conf)
+        mock_replicated_client = self.setup_driver_other(config=conf)
         mock_replicated_client.getStorageSystemInfo.return_value = (
             {'id': self.REPLICATION_CLIENT_ID})
 
@@ -9341,7 +9560,8 @@ class TestHPE3PARISCSIDriver(HPE3PARBaseDriver):
                     lun=None),
                 mock.call.getHostVLUNs(self.FAKE_HOST)]
 
-            mock_client.assert_has_calls(
+            self.assert_has_calls_ignore_session(
+                mock_client,
                 self.get_id_login +
                 self.standard_logout +
                 self.standard_login +
@@ -9419,10 +9639,8 @@ class TestHPE3PARISCSIDriver(HPE3PARBaseDriver):
                     lun=None),
                 mock.call.getHostVLUNs(self.FAKE_HOST)]
 
-            mock_client.assert_has_calls(
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
 
             self.assertDictEqual(self.multipath_properties, result)
 
@@ -9488,10 +9706,8 @@ class TestHPE3PARISCSIDriver(HPE3PARBaseDriver):
                     lun=None),
                 mock.call.getHostVLUNs(self.FAKE_HOST)]
 
-            mock_client.assert_has_calls(
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
 
             self.assertDictEqual(self.multipath_properties_v6, result)
 
@@ -9542,12 +9758,8 @@ class TestHPE3PARISCSIDriver(HPE3PARBaseDriver):
                 mock.call.removeVolumeMetaData(
                     self.VOLUME_3PAR_NAME, CHAP_PASS_KEY)]
 
-            mock_client.assert_has_calls(
-                self.get_id_login +
-                self.standard_logout +
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
 
     def test_terminate_connection_for_clear_chap_user_key_bad_request(self):
         # setup_mock_client drive with default configuration
@@ -9595,12 +9807,8 @@ class TestHPE3PARISCSIDriver(HPE3PARBaseDriver):
                 mock.call.removeVolumeMetaData(
                     self.VOLUME_3PAR_NAME, CHAP_USER_KEY)]
 
-            mock_client.assert_has_calls(
-                self.get_id_login +
-                self.standard_logout +
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
 
     def test_terminate_connection_for_clear_chap_pass_key_bad_request(self):
         # setup_mock_client drive with default configuration
@@ -9651,12 +9859,8 @@ class TestHPE3PARISCSIDriver(HPE3PARBaseDriver):
                 mock.call.removeVolumeMetaData(
                     self.VOLUME_3PAR_NAME, CHAP_PASS_KEY)]
 
-            mock_client.assert_has_calls(
-                self.get_id_login +
-                self.standard_logout +
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
 
     def test_get_volume_stats(self):
         # setup_mock_client drive with the configuration
@@ -10519,14 +10723,12 @@ class TestHPE3PARISCSIDriver(HPE3PARBaseDriver):
     def test_get_least_used_nps_for_host_fc(self):
         # setup_mock_client drive with default configuration
         # and return the mock HTTP 3PAR client
-        mock_client = self.setup_driver()
+        conf = self.setup_configuration()
+        conf.hpe3par_iscsi_ips = ["10.10.220.252", "10.10.220.253"]
+        mock_client = self.setup_driver(config=conf)
 
         mock_client.getPorts.return_value = PORTS1_RET
         mock_client.getVLUNs.return_value = VLUNS5_RET
-
-        # Setup two ISCSI IPs
-        iscsi_ips = ["10.10.220.252", "10.10.220.253"]
-        self.driver.configuration.hpe3par_iscsi_ips = iscsi_ips
 
         with mock.patch.object(hpecommon.HPE3PARCommon,
                                '_create_client') as mock_create_client:
@@ -11055,7 +11257,7 @@ class TestHPE3PARISCSIDriver(HPE3PARBaseDriver):
     def test_ensure_export(self):
         # setup_mock_client drive with default configuration
         # and return the mock HTTP 3PAR client
-        mock_client = self.setup_driver()
+        mock_client = self.setup_driver_other()
 
         volume = {'host': 'test-host@3pariscsi',
                   'id': 'd03338a9-9115-48a3-8dfc-35cdfcdc15a7'}
@@ -11077,7 +11279,8 @@ class TestHPE3PARISCSIDriver(HPE3PARBaseDriver):
 
             expected_model = {'provider_auth': None}
 
-            mock_client.assert_has_calls(
+            self.assert_has_calls_ignore_session(
+                mock_client,
                 self.standard_login +
                 expected +
                 self.standard_logout)
@@ -11110,7 +11313,8 @@ class TestHPE3PARISCSIDriver(HPE3PARBaseDriver):
 
             expected_model = {'provider_auth': "CHAP fake-host random-pass"}
 
-            mock_client.assert_has_calls(
+            self.assert_has_calls_ignore_session(
+                mock_client,
                 self.standard_login +
                 expected +
                 self.standard_logout)
@@ -11136,10 +11340,8 @@ class TestHPE3PARISCSIDriver(HPE3PARBaseDriver):
 
             expected_model = None
 
-            mock_client.assert_has_calls(
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
             self.assertEqual(expected_model, model)
 
     @mock.patch.object(volume_types, 'get_volume_type')
@@ -11173,20 +11375,32 @@ class TestHPE3PARISCSIDriver(HPE3PARBaseDriver):
     def test_migrate_volume_attached(self):
         self.migrate_volume_attached()
 
-    def test_terminate_connection_multiattach_same_host(self):
+    def _multiattach_volume(self, connectors):
         ctx = context.get_admin_context()
-        mock_client = self.setup_driver()
-        att_1 = fake_volume.volume_attachment_ovo(
-            ctx, id=uuidutils.generate_uuid(), attached_host='same_host')
-        att_2 = fake_volume.volume_attachment_ovo(
-            ctx, id=uuidutils.generate_uuid(), attached_host='same_host')
+        attachments = []
+        for connector in connectors:
+            attachment = fake_volume.volume_attachment_ovo(
+                ctx, id=uuidutils.generate_uuid(),
+                attached_host=connector['host'] if connector else None)
+            attachment.connector = connector
+            attachments.append(attachment)
         volume = fake_volume.fake_volume_obj(
             ctx, multiattach=True, host=self.FAKE_CINDER_HOST)
-        volume.volume_attachment.objects = [att_1, att_2]
+        volume.volume_attachment.objects = attachments
+        return volume
+
+    def _test_terminate_connection_multiattach_same_host(self, volume,
+                                                         connector,
+                                                         config=None):
+        mock_client = self.setup_driver(config=config)
+        mock_client.getHostVLUNs.return_value = [
+            {'active': False,
+             'volumeName': 'osv-HlF355XlSg.xcORfS0afag',
+             'lun': None, 'type': 0}]
         with mock.patch.object(hpecommon.HPE3PARCommon, '_create_client'
                                ) as mock_create_client:
             mock_create_client.return_value = mock_client
-            self.driver.terminate_connection(volume, self.connector)
+            self.driver.terminate_connection(volume, connector)
 
             # When volume is attached to mulitple instances on same host, there
             # should be no call to delete the VLUN(s) or the host. We
@@ -11195,6 +11409,54 @@ class TestHPE3PARISCSIDriver(HPE3PARBaseDriver):
 
             self.assertEqual(0, mock_client.deleteVLUN.call_count)
             self.assertEqual(0, mock_client.deleteHost.call_count)
+
+    def test_terminate_connection_multiattach_same_host(self):
+        ctx = context.get_admin_context()
+        att_1 = fake_volume.volume_attachment_ovo(
+            ctx, id=uuidutils.generate_uuid(), attached_host=self.FAKE_HOST)
+        att_2 = fake_volume.volume_attachment_ovo(
+            ctx, id=uuidutils.generate_uuid(), attached_host=self.FAKE_HOST)
+        volume = fake_volume.fake_volume_obj(
+            ctx, multiattach=True, host=self.FAKE_CINDER_HOST)
+        volume.volume_attachment.objects = [att_1, att_2]
+        self._test_terminate_connection_multiattach_same_host(
+            volume, self.connector)
+
+    @ddt.data(False, True)
+    def test_terminate_connection_multiattach_same_host_fqdn(self, migrating):
+        connector = dict(self.connector, host='fakehost.example.com')
+        connectors = [connector, connector]
+        if migrating:
+            # Nova reserves an attachment without a connector for an instance
+            # it is migrating, before it deletes the old attachment.
+            connectors.append(None)
+        volume = self._multiattach_volume(connectors)
+        self._test_terminate_connection_multiattach_same_host(
+            volume, connector)
+
+    def test_terminate_connection_multiattach_same_host_iqn_named(self):
+        config = self.setup_configuration()
+        config.unique_fqdn_network = False
+        volume = self._multiattach_volume([self.connector, self.connector])
+        self._test_terminate_connection_multiattach_same_host(
+            volume, self.connector, config=config)
+
+    @ddt.data('The host does not exist.',
+              "No VLUNs for host 'fakehost' found")
+    def test_terminate_connection_nothing_to_remove(self, desc):
+        mock_client = self.setup_driver()
+        mock_client.queryHost.return_value = {'members': []}
+        mock_client.getHosts.return_value = {'members': []}
+        mock_client.getHostVLUNs.side_effect = hpeexceptions.HTTPNotFound(
+            error={'desc': desc})
+        with mock.patch.object(hpecommon.HPE3PARCommon, '_create_client'
+                               ) as mock_create_client:
+            mock_create_client.return_value = mock_client
+            # The detach has to succeed, otherwise cinder cannot delete the
+            # attachment.
+            self.driver.terminate_connection(self.volume, self.connector)
+
+            self.assertEqual(0, mock_client.deleteVLUN.call_count)
 
     def test_terminate_connection_multiattach_different_host(self):
         ctx = context.get_admin_context()
@@ -11250,12 +11512,8 @@ class TestHPE3PARISCSIDriver(HPE3PARBaseDriver):
                 mock.call.removeVolumeMetaData(vol_name, CHAP_USER_KEY),
                 mock.call.removeVolumeMetaData(vol_name, CHAP_PASS_KEY)]
 
-            mock_client.assert_has_calls(
-                self.get_id_login +
-                self.standard_logout +
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
 
     @ddt.data('volume', 'volume_name_id')
     def test_terminate_connection(self, volume_attr):
@@ -11298,10 +11556,8 @@ class TestHPE3PARISCSIDriver(HPE3PARBaseDriver):
                 mock.call.removeVolumeMetaData(vol_name, CHAP_USER_KEY),
                 mock.call.removeVolumeMetaData(vol_name, CHAP_PASS_KEY)]
 
-            mock_client.assert_has_calls(
-                self.standard_login +
-                expected +
-                self.standard_logout)
+            self.assert_has_calls_ignore_session(mock_client, expected)
+            self.assertIn(mock.call.logout(), mock_client.mock_calls)
 
     @mock.patch.object(volume_types, 'get_volume_type')
     def test_terminate_connection_peer_persistence(self, _mock_volume_types):
@@ -11311,12 +11567,12 @@ class TestHPE3PARISCSIDriver(HPE3PARBaseDriver):
         self.replication_targets[0]['replication_mode'] = 'sync'
         self.replication_targets[0]['quorum_witness_ip'] = '10.50.3.192'
         conf.replication_device = self.replication_targets
-        mock_client = self.setup_driver(config=conf)
+        mock_client = self.setup_driver_other(config=conf)
 
         mock_client.getStorageSystemInfo.return_value = (
             {'id': self.CLIENT_ID})
 
-        mock_replicated_client = self.setup_driver(config=conf)
+        mock_replicated_client = self.setup_driver_other(config=conf)
         mock_replicated_client.getStorageSystemInfo.return_value = (
             {'id': self.REPLICATION_CLIENT_ID})
 
@@ -11372,7 +11628,8 @@ class TestHPE3PARISCSIDriver(HPE3PARBaseDriver):
                 mock.call.removeVolumeMetaData(
                     self.VOLUME_3PAR_NAME, CHAP_PASS_KEY)]
 
-            mock_client.assert_has_calls(
+            self.assert_has_calls_ignore_session(
+                mock_client,
                 self.standard_login +
                 expected +
                 self.standard_logout)

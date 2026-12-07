@@ -3433,6 +3433,14 @@ class HPE3PARCommon(object):
                         if wwn.upper() == fc['wwn'].upper():
                             return host['name']
 
+    def _get_attachment_hostname(self, attachment):
+        # attached_host is the raw connector host, but exports are made
+        # under the name from _safe_hostname(), so normalize it the same way.
+        connector = attachment.connector
+        if not (connector and connector.get('host')):
+            connector = {'host': str(attachment.attached_host)}
+        return self._safe_hostname(connector, self.config)
+
     def terminate_connection(self, volume, hostname, wwn=None, iqn=None,
                              remote_client=None):
         """Driver entry point to detach a volume from an instance."""
@@ -3469,7 +3477,8 @@ class HPE3PARCommon(object):
 
                 count = 0
                 for i in range(num_hosts):
-                    hostname_i = str(attachment_list[i].attached_host)
+                    hostname_i = self._get_attachment_hostname(
+                        attachment_list[i])
                     if hostname == hostname_i:
                         # current host
                         count = count + 1
@@ -3535,12 +3544,18 @@ class HPE3PARCommon(object):
                         hostname = self._get_3par_hostname_from_wwn_iqn(
                             wwn,
                             iqn)
-                        # no 3par host, re-throw
                         if hostname is None:
-                            LOG.exception("Exception: %s", e)
-                            raise
+                            LOG.warning("3PAR host for volume %(name)s no "
+                                        "longer exists, so there is no vlun "
+                                        "to remove.", {'name': volume.name})
+                            return
+            elif 'No VLUNs for host' in e.get_description():
+                LOG.warning("3PAR host %(host)s has no vluns, so there is "
+                            "no vlun to remove for volume %(name)s.",
+                            {'host': hostname, 'name': volume.name})
+                return
             else:
-                # not a 'host does not exist' HTTPNotFound exception, re-throw
+                # any other HTTPNotFound exception, re-throw
                 LOG.error("Exception: %s", e)
                 raise
 
