@@ -1043,6 +1043,20 @@ class AlletraMPService(SystemWorkflow,
         vvs_name = self._encode_name(volume_id)
         return "vvs-%s" % vvs_name
 
+    def _get_generated_vvs_candidates(self, volume):
+        """Get the names a volume's generated QoS vvset can have.
+
+        A volume migrated while attached keeps backend names derived from
+        its _name_id, so the generated vvset may be named after either
+        identifier.
+        """
+        candidates = []
+        name_id = volume.get('_name_id')
+        if name_id and name_id != volume['id']:
+            candidates.append(self._get_alletramp_vvs_name(name_id))
+        candidates.append(self._get_alletramp_vvs_name(volume['id']))
+        return candidates
+
     def _get_alletramp_unm_name(self, volume_id):
         unm_name = self._encode_name(volume_id)
         return "unm-%s" % unm_name
@@ -11552,6 +11566,50 @@ class ModifySpecsTask(flow_utils.CinderTask):
             retype_replication_destroyed['value'] = True
         self.needs_revert = True
 
+    def _delete_generated_vvset(self, alletra_mp_service, vvs_name, volume,
+                                volume_name, retype_replication_destroyed):
+        try:
+            alletra_mp_service._delete_generated_qos_vvset(
+                vvs_name, volume_name)
+            self.needs_revert = True
+        except flowkit_exceptions.HTTPNotFound as ex:
+            ex_str = str(ex)
+            LOG.debug("flowkit HTTPNotFound: %s", ex_str)
+            if str(constants.API_ERROR_102) not in ex_str:
+                LOG.error("Unexpected error when retype() tried to "
+                          "deleteVolumeSet(%s)", vvs_name)
+                raise
+        except flowkit_exceptions.HTTPBadRequest as ex:
+            ex_str = str(ex)
+            LOG.debug("flowkit HTTPBadRequest: %s", ex_str)
+            # Error 29 means the vvset is still admitted to a Remote Copy
+            # Group. This happens when retyping a *replicated* volume from
+            # a QoS type to a non-QoS type: the auto-generated vvset must
+            # be deleted here, but the volume is still a member of its RCG
+            # (ReplicateVolumeTask, which tears down replication, runs
+            # after this task). The array refuses to delete a vvset that
+            # belongs to an RCG. Tear down the volume's remote copy group
+            # first (retype=True preserves the base VV), then retry the
+            # deletion. ReplicateVolumeTask re-establishes replication
+            # afterwards when the target type is still replicated.
+            if str(constants.API_ERROR_29) in ex_str:
+                LOG.info("vvset %(vvs)s is admitted to a remote copy "
+                         "group; tearing down replication before "
+                         "deleting it during retype.",
+                         {'vvs': vvs_name})
+                alletra_mp_service._do_volume_replication_destroy(
+                    volume, retype=True)
+                self.replication_destroyed = True
+                if retype_replication_destroyed is not None:
+                    retype_replication_destroyed['value'] = True
+                self.needs_revert = True
+                alletra_mp_service._delete_generated_qos_vvset(
+                    vvs_name, volume_name)
+            else:
+                LOG.error("Unexpected error when retype() tried to "
+                          "deleteVolumeSet(%s)", vvs_name)
+                raise
+
     def execute(
             self,
             alletra_mp_service,
@@ -11585,48 +11643,11 @@ class ModifySpecsTask(flow_utils.CinderTask):
             # If any extra or QoS specs changed, remove the generated vvset
             # created for the old type.  The helper handles QoS/vvset
             # dependencies in array-safe order.
-            vvs_name = alletra_mp_service._get_alletramp_vvs_name(volume['id'])
-            try:
-                alletra_mp_service._delete_generated_qos_vvset(
-                    vvs_name, volume_name)
-                self.needs_revert = True
-            except flowkit_exceptions.HTTPNotFound as ex:
-                ex_str = str(ex)
-                LOG.debug("flowkit HTTPNotFound: %s", ex_str)
-                if str(constants.API_ERROR_102) not in ex_str:
-                    LOG.error("Unexpected error when retype() tried to "
-                              "deleteVolumeSet(%s)", vvs_name)
-                    raise
-            except flowkit_exceptions.HTTPBadRequest as ex:
-                ex_str = str(ex)
-                LOG.debug("flowkit HTTPBadRequest: %s", ex_str)
-                # Error 29 means the vvset is still admitted to a Remote Copy
-                # Group. This happens when retyping a *replicated* volume from
-                # a QoS type to a non-QoS type: the auto-generated vvset must
-                # be deleted here, but the volume is still a member of its RCG
-                # (ReplicateVolumeTask, which tears down replication, runs
-                # after this task). The array refuses to delete a vvset that
-                # belongs to an RCG. Tear down the volume's remote copy group
-                # first (retype=True preserves the base VV), then retry the
-                # deletion. ReplicateVolumeTask re-establishes replication
-                # afterwards when the target type is still replicated.
-                if str(constants.API_ERROR_29) in ex_str:
-                    LOG.info("vvset %(vvs)s is admitted to a remote copy "
-                             "group; tearing down replication before "
-                             "deleting it during retype.",
-                             {'vvs': vvs_name})
-                    alletra_mp_service._do_volume_replication_destroy(
-                        volume, retype=True)
-                    self.replication_destroyed = True
-                    if retype_replication_destroyed is not None:
-                        retype_replication_destroyed['value'] = True
-                    self.needs_revert = True
-                    alletra_mp_service._delete_generated_qos_vvset(
-                        vvs_name, volume_name)
-                else:
-                    LOG.error("Unexpected error when retype() tried to "
-                              "deleteVolumeSet(%s)", vvs_name)
-                    raise
+            for vvs_name in (
+                    alletra_mp_service._get_generated_vvs_candidates(volume)):
+                self._delete_generated_vvset(
+                    alletra_mp_service, vvs_name, volume, volume_name,
+                    retype_replication_destroyed)
 
             if new_vvs or new_qos or new_flash_cache:
                 alletra_mp_service._add_volume_to_volume_set(
@@ -11651,20 +11672,21 @@ class ModifySpecsTask(flow_utils.CinderTask):
             # If any extra or qos specs changed then remove the old
             # special VV set that we create and recreate it per
             # the old type specs.
-            vvs_name = alletra_mp_service._get_alletramp_vvs_name(volume['id'])
-            try:
-                vs_wf.delete_volumeset(vvs_name)
-                alletra_mp_service._wait_for_volumeset_deleted(vvs_name)
-            except flowkit_exceptions.HTTPNotFound as ex:
-                ex_str = str(ex)
-                LOG.debug("flowkit HTTPNotFound: %s", ex_str)
-                # HTTPNotFound(code=102) is OK.  Set does not exist.
-                if str(constants.API_ERROR_102) not in ex_str:
+            for vvs_name in (
+                    alletra_mp_service._get_generated_vvs_candidates(volume)):
+                try:
+                    vs_wf.delete_volumeset(vvs_name)
+                    alletra_mp_service._wait_for_volumeset_deleted(vvs_name)
+                except flowkit_exceptions.HTTPNotFound as ex:
+                    ex_str = str(ex)
+                    LOG.debug("flowkit HTTPNotFound: %s", ex_str)
+                    # HTTPNotFound(code=102) is OK.  Set does not exist.
+                    if str(constants.API_ERROR_102) not in ex_str:
+                        LOG.error("Unexpected error when retype() revert "
+                                  "tried to deleteVolumeSet(%s)", vvs_name)
+                except Exception:
                     LOG.error("Unexpected error when retype() revert "
                               "tried to deleteVolumeSet(%s)", vvs_name)
-            except Exception:
-                LOG.error("Unexpected error when retype() revert "
-                          "tried to deleteVolumeSet(%s)", vvs_name)
 
             if (old_vvs is not None or old_qos is not None or
                     old_flash_cache is not None):
