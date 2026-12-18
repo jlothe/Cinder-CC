@@ -64,6 +64,25 @@ from cinder.volume import volume_utils
 LOG = logging.getLogger(__name__)
 
 
+def _parse_volume_comment(comment):
+    try:
+        try:
+            parsed = json.loads(comment)
+        except json.JSONDecodeError:
+            parsed = ast.literal_eval(comment)
+            LOG.warning("Volume comment uses legacy Python literal format.")
+    except (SyntaxError, TypeError, ValueError) as ex:
+        msg = _("Volume comment is not valid JSON or a legacy Python literal.")
+        LOG.error(msg)
+        raise exception.VolumeBackendAPIException(data=msg) from ex
+
+    if not isinstance(parsed, dict):
+        msg = _("Volume comment must be an object.")
+        LOG.error(msg)
+        raise exception.VolumeBackendAPIException(data=msg)
+    return parsed
+
+
 flowkit = None
 
 
@@ -2124,10 +2143,7 @@ class AlletraMPService(SystemWorkflow,
         return word.groups()[0].strip(' ')
 
     def _get_alletramp_vol_comment_value(self, vol_comment, key):
-        comment_dict = dict(ast.literal_eval(vol_comment))
-        if key in comment_dict:
-            return comment_dict[key]
-        return None
+        return _parse_volume_comment(vol_comment).get(key)
 
     def _get_model_update(self, volume_host, cpg, replication=False,
                           provider_location=None, hpe_tiramisu=None):
@@ -11391,7 +11407,7 @@ class ModifyVolumeTask(flow_utils.CinderTask):
         if not old_comment:
             comment_dict = {}
         else:
-            comment_dict = dict(ast.literal_eval(old_comment))
+            comment_dict = _parse_volume_comment(old_comment)
         if 'vvs' in comment_dict:
             del comment_dict['vvs']
         if 'qos' in comment_dict:
